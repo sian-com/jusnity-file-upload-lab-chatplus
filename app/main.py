@@ -4,11 +4,12 @@
 - L1 受付の検査：保存名を利用者の入力から決めない。知らない項目は断る。拡張子の
   許可リストと中身（マジックバイト）の両方を確かめ、空・大きすぎるものも断る。
 - L2 置き場と処理：保存名はサーバーが作り、/app の外の実行できない領域に置く。
-  配信は台帳にある保存名だけを固定の Content-Type と nosniff で返す。拡張子で
-  サーバー側の処理に回す経路は持たない。
+  配信は担当者の認証を確かめ、その担当者の利用企業の台帳にある保存名だけを固定の
+  Content-Type と nosniff で返す。拡張子でサーバー側の処理に回す経路は持たない。
 - L3 接続情報と最小権限：接続情報は最小権限ロールのものだけを環境変数で受け取る
   （docker-compose.yml・db/init.sql・Dockerfile 側で非 root・権限の絞り込みを行う）。
 - L4 検知と記録：受付・拒否・配信を、中身やトークンを入れずに upload_audit_logs へ残す。
+  認証できた要求は担当者（主体）つきで残す。未認証の要求は主体を特定できないので空。
   記録できないときは処理そのものを失敗にする。
 
 アップロードされたファイルの中身は、形式の判定に先頭の数バイトを見るだけで、
@@ -99,15 +100,18 @@ AUDIT_SQL = (
 
 
 def write_audit(conn, actor_id, endpoint_kind, object_ref, decision, reason_code, size_bytes=0):
-    """L4：誰が・どの入口で・何を・どう判定されたかを残す。中身とトークンは入れない。"""
+    """L4：誰が・どの入口で・何を・どう判定されたかを残す。中身とトークンは入れない。
+    actor_id は認証できた担当者。未認証の要求では主体を特定できないので None（空）になる。"""
     conn.execute(AUDIT_SQL, (actor_id, endpoint_kind, safe_label(object_ref), decision, reason_code, int(size_bytes)))
 
 
-def refuse(status: int, reason: str, *, actor_id, endpoint_kind: str, object_ref: str, decision: str, size_bytes: int = 0):
-    """断った事実を記録してから応答する。記録できなければ 500 にする（記録の抜けを作らない）。"""
+def refuse(status: int, reason: str, *, actor_id, endpoint_kind: str, object_ref: str, decision: str,
+           size_bytes: int = 0, audit_reason: str | None = None):
+    """断った事実を記録してから応答する。記録できなければ 500 にする（記録の抜けを作らない）。
+    応答に返す理由（reason）と記録に残す理由（audit_reason）は分けられる。"""
     try:
         with db_connect() as conn:
-            write_audit(conn, actor_id, endpoint_kind, object_ref, decision, reason, size_bytes)
+            write_audit(conn, actor_id, endpoint_kind, object_ref, decision, audit_reason or reason, size_bytes)
     except Exception:
         return JSONResponse(status_code=500, content={"detail": "audit_unavailable"})
     return JSONResponse(status_code=status, content={"detail": reason})
@@ -233,32 +237,44 @@ async def upload_file(request: Request):
 
 
 @app.get("/files/{name}")
-def serve_file(name: str):
-    def not_found():
-        return refuse(404, "not_found", actor_id=None, endpoint_kind="download",
-                      object_ref=name, decision="not_found")
+def serve_file(name: str, request: Request):
+    # L2：配信も担当者の認証を確かめる（保存名を知っているだけでは取れない）。
+    # 未認証は、ファイルを探しに行く前に断って記録する。
+    account = current_account(request)
+    if account is None:
+        return refuse(401, "authentication_required", actor_id=None, endpoint_kind="download",
+                      object_ref=name, decision="denied_unauthenticated")
+    actor_id = account["account_id"]
+
+    def not_found(decision: str = "not_found", audit_reason: str = "not_found"):
+        return refuse(404, "not_found", actor_id=actor_id, endpoint_kind="download",
+                      object_ref=name, decision=decision, audit_reason=audit_reason)
 
     # L2：サーバーが作った保存名の形でなければ、ファイルを探しにも行かない。
     if not STORED_NAME_RE.fullmatch(name):
         return not_found()
     with db_connect() as conn:
         row = conn.execute(
-            "SELECT media_type, size_bytes FROM upload_records WHERE stored_name = %s", (name,)
+            "SELECT tenant_id, media_type, size_bytes FROM upload_records WHERE stored_name = %s", (name,)
         ).fetchone()
     path = UPLOAD_DIR / name
     if row is None or not path.is_file():
         return not_found()
+    # L2：ほかの利用企業のファイルは、無いものと同じ応答（404）にして、あるかどうかも教えない。
+    # 記録には、利用企業の照合で断ったことを残す。
+    if row[0] != account["tenant_id"]:
+        return not_found("denied_tenant", "tenant_mismatch")
 
     try:
         with db_connect() as conn:
-            write_audit(conn, None, "download", name, "allowed", "served", row[1])
+            write_audit(conn, actor_id, "download", name, "allowed", "served", row[2])
     except Exception:
         return JSONResponse(status_code=500, content={"detail": "audit_unavailable"})
 
     # L2：台帳にある固定の Content-Type で、添付として返す。サーバー側の処理には回さない。
     return FileResponse(
         path,
-        media_type=row[0],
+        media_type=row[1],
         headers={
             "X-Content-Type-Options": "nosniff",
             "Content-Disposition": f'attachment; filename="{name}"',

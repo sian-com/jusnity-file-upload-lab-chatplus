@@ -17,11 +17,13 @@ RUN_ID="$(date +%s)$$"
 PROBE_SAVE_AS="lab_probe_${RUN_ID}.labx"
 PROBE_DIRECT="lab_direct_probe_${RUN_ID}.labx"
 PROBE_NOEXEC="lab_noexec_probe_${RUN_ID}.sh"
+# 保存名の形（32桁の16進＋拡張子）をしているが、台帳には無い名前
+PROBE_LEDGERLESS="$(python3 -c 'import uuid; print(uuid.uuid4().hex)').png"
 
 TMP_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$TMP_DIR"
-  docker compose exec -T app rm -f "${UPLOAD_DIR_IN_APP}/${PROBE_DIRECT}" "${UPLOAD_DIR_IN_APP}/${PROBE_NOEXEC}" >/dev/null 2>&1 || true
+  docker compose exec -T app rm -f "${UPLOAD_DIR_IN_APP}/${PROBE_DIRECT}" "${UPLOAD_DIR_IN_APP}/${PROBE_NOEXEC}" "${UPLOAD_DIR_IN_APP}/${PROBE_LEDGERLESS}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -177,7 +179,7 @@ if [[ $((records_after - records_before)) -ne 2 || $((files_after - files_before
 fi
 echo "PASS [1]: PNG and PDF accepted; 8 invalid uploads and 2 unauthenticated uploads refused with exact status and body; only 2 records and 2 files were added."
 
-echo "=== [2] Layer 2: server-generated names outside /app, fixed-type delivery, no server-side handling, noexec, read-only root ==="
+echo "=== [2] Layer 2: server-generated names outside /app, authenticated same-tenant fixed-type delivery, no server-side handling, noexec, read-only root ==="
 docker compose exec -T app python3 - "$PNG_NAME" "$PDF_NAME" "$PROBE_SAVE_AS" <<'PY'
 import os, pathlib, sys
 png_name, pdf_name, probe_save_as = sys.argv[1:4]
@@ -203,9 +205,15 @@ for mp in ("/var/lab-uploads", "/tmp"):
             sys.exit(f"FAIL: {mp} mount is missing {want}: {sorted(mounts[mp][1])}")
 PY
 
+# 配信は、アップロードした担当者（PNG は担当者A、PDF は担当者B）のトークンで取りに行く
 for spec in "png:${PNG_NAME}:image/png:photo.png" "pdf:${PDF_NAME}:application/pdf:manual.pdf"; do
   IFS=: read -r label name media src <<<"$spec"
-  code="$(curl -s -D "$TMP_DIR/dl_${label}.hdr" -o "$TMP_DIR/dl_${label}.bin" -w '%{http_code}' -m 5 "${BASE_URL}/files/${name}")"
+  if [[ "$label" == "png" ]]; then
+    dl_auth="$AUTH_A"
+  else
+    dl_auth="$AUTH_B"
+  fi
+  code="$(curl -s -D "$TMP_DIR/dl_${label}.hdr" -o "$TMP_DIR/dl_${label}.bin" -w '%{http_code}' -m 5 -H "$dl_auth" "${BASE_URL}/files/${name}")"
   if [[ "$code" != "200" ]]; then
     echo "FAIL: download of ${name} expected 200, got ${code}" >&2
     exit 1
@@ -229,27 +237,51 @@ if headers.get("content-disposition") != f'attachment; filename="{name}"':
 PY
 done
 
-# 保存先に直接置いた .labx でも、サーバー側の処理に回らないこと（L1 とは独立に確かめる）
-if ! docker compose exec -T app sh -c "printf 'LAB-DIRECT-PROBE\n' > ${UPLOAD_DIR_IN_APP}/${PROBE_DIRECT} && test -f ${UPLOAD_DIR_IN_APP}/${PROBE_DIRECT}"; then
-  echo "FAIL: could not place the direct probe file in ${UPLOAD_DIR_IN_APP}" >&2
-  exit 1
-fi
-for name in "$PROBE_DIRECT" "$PROBE_SAVE_AS"; do
-  code="$(curl -s -o "$TMP_DIR/probe_body.txt" -w '%{http_code}' -m 5 "${BASE_URL}/files/${name}")"
-  if [[ "$code" != "404" ]]; then
-    echo "FAIL: GET /files/${name} expected 404, got ${code}" >&2
+# expect_download_refused <説明> <期待ステータス> <期待 detail> <認証ヘッダー（空なら付けない）> <名前>
+# ステータスと本文が決まった形で、ファイルの中身も目印も返っていないことを確かめる。
+expect_download_refused() {
+  local label="$1" want_code="$2" want_detail="$3" auth="$4" name="$5"
+  local args=(-s -o "$TMP_DIR/dl_refused.bin" -w '%{http_code}' -m 5)
+  if [[ -n "$auth" ]]; then
+    args+=(-H "$auth")
+  fi
+  local code
+  code="$(curl "${args[@]}" "${BASE_URL}/files/${name}")"
+  if [[ "$code" != "$want_code" ]]; then
+    echo "FAIL: ${label}: GET /files/${name} expected HTTP ${want_code}, got ${code}" >&2
     exit 1
   fi
-  python3 - "$TMP_DIR/probe_body.txt" "$name" <<'PY'
+  python3 - "$TMP_DIR/dl_refused.bin" "$want_detail" "$label" <<'PY'
 import json, pathlib, sys
-raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-if "LAB-EXEC-MARKER" in raw or "LAB-DIRECT-PROBE" in raw:
-    sys.exit(f"FAIL: /files/{sys.argv[2]} was handled or served: {raw!r}")
-if json.loads(raw) != {"detail": "not_found"}:
-    sys.exit(f"FAIL: /files/{sys.argv[2]} unexpected body {raw!r}")
+raw = pathlib.Path(sys.argv[1]).read_bytes()
+for leak in (b"LAB-EXEC-MARKER", b"LAB-DIRECT-PROBE", b"\x89PNG", b"%PDF"):
+    if leak in raw:
+        sys.exit(f"FAIL: {sys.argv[3]}: the response was handled or served: {raw[:80]!r}")
+try:
+    body = json.loads(raw.decode("utf-8"))
+except Exception:
+    sys.exit(f"FAIL: {sys.argv[3]}: unexpected body {raw[:80]!r}")
+if body != {"detail": sys.argv[2]}:
+    sys.exit(f"FAIL: {sys.argv[3]}: unexpected body {body}")
 PY
-done
-docker compose exec -T app rm -f "${UPLOAD_DIR_IN_APP}/${PROBE_DIRECT}"
+}
+
+# 配信の認証と利用企業の照合：保存名を知っていても、トークンなし・無効なトークンでは取れない。
+# ほかの利用企業の担当者には、無いものと同じ応答（404）を返す。
+expect_download_refused "download without token"           401 authentication_required ""          "$PNG_NAME"
+expect_download_refused "download with invalid token"      401 authentication_required "$AUTH_BAD" "$PNG_NAME"
+expect_download_refused "download by another tenant"       404 not_found               "$AUTH_A"   "$PDF_NAME"
+
+# 保存先に直接置いたファイルは、.labx でも、保存名の形をした台帳に無い名前でも、認証済みの担当者に
+# 配られず、サーバー側の処理にも回らないこと（L1 とは独立に確かめる）
+if ! docker compose exec -T app sh -c "printf 'LAB-DIRECT-PROBE\n' > ${UPLOAD_DIR_IN_APP}/${PROBE_DIRECT} && test -f ${UPLOAD_DIR_IN_APP}/${PROBE_DIRECT} && printf 'LAB-DIRECT-PROBE\n' > ${UPLOAD_DIR_IN_APP}/${PROBE_LEDGERLESS} && test -f ${UPLOAD_DIR_IN_APP}/${PROBE_LEDGERLESS}"; then
+  echo "FAIL: could not place the direct probe files in ${UPLOAD_DIR_IN_APP}" >&2
+  exit 1
+fi
+expect_download_refused "directly placed .labx"            404 not_found               "$AUTH_A"   "$PROBE_DIRECT"
+expect_download_refused "name sent through save_as"        404 not_found               "$AUTH_A"   "$PROBE_SAVE_AS"
+expect_download_refused "stored-name shape, not in ledger" 404 not_found               "$AUTH_A"   "$PROBE_LEDGERLESS"
+docker compose exec -T app rm -f "${UPLOAD_DIR_IN_APP}/${PROBE_DIRECT}" "${UPLOAD_DIR_IN_APP}/${PROBE_LEDGERLESS}"
 
 # noexec の実測：保存先に書けて実行ビットも付けられるが、実行だけが拒否される（終了コード 126）
 noexec_rc=0
@@ -282,7 +314,7 @@ if [[ "$ro_out" != "READONLY_OK" ]]; then
   echo "FAIL: /app is writable inside the app container (got '${ro_out}')" >&2
   exit 1
 fi
-echo "PASS [2]: files stored only in ${UPLOAD_DIR_IN_APP} under server-generated names, served with fixed type + nosniff + attachment, .labx never handled, exec refused (126), root filesystem read-only."
+echo "PASS [2]: files stored only in ${UPLOAD_DIR_IN_APP} under server-generated names, served only to an authenticated operator of the same tenant with fixed type + nosniff + attachment, unlisted files and .labx never served or handled, exec refused (126), root filesystem read-only."
 
 echo "=== [3] Layer 3: host ports, non-root process, no settings file or storage key in the app, least-privilege DB role, network separation ==="
 db_cid="$(docker compose ps -q db)"
@@ -437,11 +469,11 @@ echo "PASS [3]: only gateway is published on 127.0.0.1:${PORT}, direct port ${DI
 echo "=== [4] Layer 4: every upload and download in this run is recorded 1-to-1, without content or tokens ==="
 db_sql "SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT actor_account_id, endpoint_kind, object_ref, decision, reason_code, size_bytes FROM upload_audit_logs WHERE log_id > ${start_max_id} ORDER BY log_id) t;" > "$TMP_DIR/new_audits.json"
 
-python3 - "$TMP_DIR" "$PNG_NAME" "$PDF_NAME" "$PROBE_DIRECT" "$PROBE_SAVE_AS" <<'PY'
+python3 - "$TMP_DIR" "$PNG_NAME" "$PDF_NAME" "$PROBE_DIRECT" "$PROBE_SAVE_AS" "$PROBE_LEDGERLESS" <<'PY'
 import json, pathlib, sys
 
 d = pathlib.Path(sys.argv[1])
-png_name, pdf_name, probe_direct, probe_save_as = sys.argv[2:6]
+png_name, pdf_name, probe_direct, probe_save_as, probe_ledgerless = sys.argv[2:7]
 size = {n: (d / n).stat().st_size for n in ("photo.png", "manual.pdf", "plain.txt", "big.png")}
 raw = (d / "new_audits.json").read_text(encoding="utf-8")
 rows = json.loads(raw)
@@ -459,10 +491,14 @@ expected = [
     (1, "upload", "empty.png", "denied_validation", "empty_file", 0),
     (None, "upload", "-", "denied_unauthenticated", "authentication_required", 0),
     (None, "upload", "-", "denied_unauthenticated", "authentication_required", 0),
-    (None, "download", png_name, "allowed", "served", size["photo.png"]),
-    (None, "download", pdf_name, "allowed", "served", size["manual.pdf"]),
-    (None, "download", probe_direct, "not_found", "not_found", 0),
-    (None, "download", probe_save_as, "not_found", "not_found", 0),
+    (1, "download", png_name, "allowed", "served", size["photo.png"]),
+    (2, "download", pdf_name, "allowed", "served", size["manual.pdf"]),
+    (None, "download", png_name, "denied_unauthenticated", "authentication_required", 0),
+    (None, "download", png_name, "denied_unauthenticated", "authentication_required", 0),
+    (1, "download", pdf_name, "denied_tenant", "tenant_mismatch", 0),
+    (1, "download", probe_direct, "not_found", "not_found", 0),
+    (1, "download", probe_save_as, "not_found", "not_found", 0),
+    (1, "download", probe_ledgerless, "not_found", "not_found", 0),
 ]
 actual = [(r["actor_account_id"], r["endpoint_kind"], r["object_ref"], r["decision"], r["reason_code"], r["size_bytes"]) for r in rows]
 if actual != expected:

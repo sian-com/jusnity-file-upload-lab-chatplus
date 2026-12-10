@@ -59,12 +59,13 @@ CREATE TABLE upload_records (
 );
 
 -- アップロードと配信の記録（L4）。アプリのロールは追記だけできる。
+-- actor_account_id は認証できた担当者。未認証の要求では主体を特定できないので NULL。
 CREATE TABLE upload_audit_logs (
     log_id           BIGSERIAL PRIMARY KEY,
     actor_account_id INTEGER,
     endpoint_kind    TEXT NOT NULL CHECK (endpoint_kind IN ('upload', 'download')),
     object_ref       TEXT NOT NULL CHECK (object_ref ~ '^[A-Za-z0-9._-]{1,80}$'),
-    decision         TEXT NOT NULL CHECK (decision IN ('allowed', 'denied_unauthenticated', 'denied_validation', 'not_found')),
+    decision         TEXT NOT NULL CHECK (decision IN ('allowed', 'denied_unauthenticated', 'denied_validation', 'denied_tenant', 'not_found')),
     reason_code      TEXT NOT NULL CHECK (reason_code ~ '^[a-z_]{1,40}$'),
     size_bytes       INTEGER NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
