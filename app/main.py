@@ -110,15 +110,18 @@ def ready():
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    # 通常の画面はファイルだけを送る（保存名を指定する項目 save_as は画面に無い）。
+    # 通常の送り方はファイル（項目 file）だけを送る。保存名を指定する項目 save_as は案内に無い。
+    # この教材の API は担当者のトークンを Authorization ヘッダーで受け取る。ブラウザの
+    # フォームはこのヘッダーを付けられないため、画面からの送信は用意していない。
     return (
         "<!doctype html><meta charset='utf-8'><title>lab_support_desk</title>"
         "<h1>lab_support_desk</h1>"
         "<p>架空データだけを使うローカル学習用の管理画面です。</p>"
         "<p>添付できる形式：PNG / JPEG / GIF / PDF</p>"
-        "<form method='post' action='/api/uploads' enctype='multipart/form-data'>"
-        "<input type='file' name='file' accept='.png,.jpg,.jpeg,.gif,.pdf'>"
-        "<button type='submit'>アップロード</button></form>"
+        "<p>アップロードには、担当者のトークンを <code>Authorization: Bearer</code> ヘッダーで付ける必要があります。"
+        "ブラウザのフォームではこのヘッダーを付けられないため、この画面から送る機能はありません。"
+        "手元で試すときは次のように curl で送ってください（教材用の固定デモトークン）。</p>"
+        "<pre>curl -H 'Authorization: Bearer tok_operator_alpha' -F 'file=@photo.png' http://127.0.0.1:18580/api/uploads</pre>"
     )
 
 

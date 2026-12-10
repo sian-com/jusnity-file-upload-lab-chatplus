@@ -9,6 +9,8 @@ DIRECT_PORT="${LAB_DIRECT_PORT:-18581}"
 BASE_URL="http://127.0.0.1:${PORT}"
 # 教材用の固定デモ担当者（db/init.sql の架空アカウント）
 AUTH_A="Authorization: Bearer tok_operator_alpha"
+# save_as で送る名前は実行のたびに変える（前回の残りを再現の根拠に数えないため）
+PROBE_SAVE_AS="lab_probe_$(date +%s)$$.labx"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -27,6 +29,21 @@ if [[ "$ready_ok" -ne 1 ]]; then
   echo "ERROR: jusnity-support-desk-lab did not become ready on ${BASE_URL}" >&2
   exit 1
 fi
+
+# 相手の取り違えを防ぐ：この Compose プロジェクトのコンテナが、このチェックアウトから起動されたものか
+app_cid="$(docker compose ps -q app)"
+if [[ -z "$app_cid" ]]; then
+  echo "ERROR: the app container of this compose project is not running (start it with: docker compose up -d --build)" >&2
+  exit 1
+fi
+proj_name="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$app_cid")"
+proj_dir="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$app_cid")"
+if [[ "$(cd "$proj_dir" 2>/dev/null && pwd -P || true)" != "$(pwd -P)" ]]; then
+  echo "ERROR: compose project '${proj_name}' was started from ${proj_dir}, not from this checkout ($(pwd -P))." >&2
+  echo "       Give each checkout its own COMPOSE_PROJECT_NAME, LAB_PORT and LAB_DIRECT_PORT, and use them for up, this script and down." >&2
+  exit 1
+fi
+echo "compose project: ${proj_name} (${proj_dir})"
 
 # 無害な試験用ファイル（1x1 の PNG と、画像ではないただの文字列）をその場で作る
 python3 - "$TMP_DIR" <<'PY'
@@ -75,7 +92,7 @@ if [[ "$code" != "415" ]]; then
   echo "FAIL: direct upload of a disallowed type expected 415 (the format check exists), got ${code}" >&2
   exit 1
 fi
-code="$(upload "$TMP_DIR/r_bypass.json" "$TMP_DIR/photo.png" "photo.png" "lab_probe.labx")"
+code="$(upload "$TMP_DIR/r_bypass.json" "$TMP_DIR/photo.png" "photo.png" "$PROBE_SAVE_AS")"
 if [[ "$code" != "200" ]]; then
   echo "FAIL: upload with the extra save_as field expected 200 on vulnerable main, got ${code}" >&2
   exit 1
@@ -86,24 +103,25 @@ if [[ "$code" != "200" ]]; then
   exit 1
 fi
 
-python3 - "$TMP_DIR/r_ok.json" "$TMP_DIR/r_direct.json" "$TMP_DIR/r_bypass.json" "$TMP_DIR/r_fake.json" <<'PY'
+python3 - "$TMP_DIR/r_ok.json" "$TMP_DIR/r_direct.json" "$TMP_DIR/r_bypass.json" "$TMP_DIR/r_fake.json" "$PROBE_SAVE_AS" <<'PY'
 import json, pathlib, sys
 ok, direct, bypass, fake = (json.loads(pathlib.Path(p).read_text(encoding="utf-8")) for p in sys.argv[1:5])
+probe = sys.argv[5]
 if ok.get("status") != "stored" or ok.get("name") != "photo.png":
     sys.exit(f"FAIL: unexpected normal upload response {ok}")
 if direct != {"detail": "file_type_not_allowed"}:
     sys.exit(f"FAIL: unexpected rejection body {direct}")
-if bypass.get("status") != "stored" or bypass.get("name") != "lab_probe.labx":
-    sys.exit(f"FAIL: expected the file to be stored as lab_probe.labx, got {bypass}")
+if bypass.get("status") != "stored" or bypass.get("name") != probe:
+    sys.exit(f"FAIL: expected the file to be stored as {probe}, got {bypass}")
 if fake.get("status") != "stored" or fake.get("name") != "fake.png":
     sys.exit(f"FAIL: expected fake.png to be stored, got {fake}")
 print("REPRODUCED Layer 1: 'note.labx' is rejected (415), but the same kind of name is stored when sent through the unchecked save_as field; file content is not compared with the extension.")
 PY
 
 echo "=== [2] Layer 2: the stored file sits in the served area and is handled server-side ==="
-code="$(curl -s -o "$TMP_DIR/marker.txt" -w '%{http_code}' -m 5 "${BASE_URL}/files/lab_probe.labx")"
+code="$(curl -s -o "$TMP_DIR/marker.txt" -w '%{http_code}' -m 5 "${BASE_URL}/files/${PROBE_SAVE_AS}")"
 if [[ "$code" != "200" ]]; then
-  echo "FAIL: GET /files/lab_probe.labx expected 200, got ${code}" >&2
+  echo "FAIL: GET /files/${PROBE_SAVE_AS} expected 200, got ${code}" >&2
   exit 1
 fi
 python3 - "$TMP_DIR/marker.txt" "$TMP_DIR/photo.png" <<'PY'
