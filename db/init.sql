@@ -1,7 +1,9 @@
 -- 教材用の架空データ（実在の企業・個人・認証情報とは関係ありません）。
--- 脆弱性のある構成 main：アプリの接続ロール desk_owner が SUPERUSER で、すべての表を読める（L3）。
+-- 修正版 solution：アプリの接続ロールを、アップロードの仕事に要る権限だけに絞る（L3）。
+-- main にあった管理ロール desk_owner は作らない（古い接続情報では入れない）。
 
-CREATE ROLE desk_owner LOGIN SUPERUSER PASSWORD 'desk_owner_demo_pass';
+CREATE ROLE desk_upload_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT
+    PASSWORD 'desk_upload_app_demo_pass_v2';
 
 -- 利用企業（架空）
 CREATE TABLE tenant_companies (
@@ -37,7 +39,7 @@ CREATE TABLE archive_objects (
     content_note TEXT NOT NULL
 );
 
--- 内部の秘密（教材用の固定デモ値）
+-- 内部の秘密（教材用の固定デモ値。main の値から替えてある）
 CREATE TABLE integration_secrets (
     secret_name  TEXT PRIMARY KEY,
     secret_value TEXT NOT NULL
@@ -49,22 +51,22 @@ CREATE TABLE upload_records (
     tenant_id     INTEGER NOT NULL REFERENCES tenant_companies(tenant_id),
     account_id    INTEGER NOT NULL REFERENCES operator_accounts(account_id),
     original_name TEXT NOT NULL,
-    stored_name   TEXT NOT NULL,
-    media_type    TEXT NOT NULL,
-    size_bytes    INTEGER NOT NULL,
+    stored_name   TEXT NOT NULL UNIQUE CHECK (stored_name ~ '^[0-9a-f]{32}\.(png|jpg|gif|pdf)$'),
+    media_type    TEXT NOT NULL CHECK (media_type IN ('image/png', 'image/jpeg', 'image/gif', 'application/pdf')),
+    size_bytes    INTEGER NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 1048576),
     sha256_hex    TEXT NOT NULL,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- アップロードと配信の記録（main では表はあるが、アプリは何も書かない。L4）
+-- アップロードと配信の記録（L4）。アプリのロールは追記だけできる。
 CREATE TABLE upload_audit_logs (
     log_id           BIGSERIAL PRIMARY KEY,
     actor_account_id INTEGER,
-    endpoint_kind    TEXT NOT NULL,
-    object_ref       TEXT NOT NULL,
-    decision         TEXT NOT NULL,
-    reason_code      TEXT NOT NULL,
-    size_bytes       INTEGER NOT NULL DEFAULT 0,
+    endpoint_kind    TEXT NOT NULL CHECK (endpoint_kind IN ('upload', 'download')),
+    object_ref       TEXT NOT NULL CHECK (object_ref ~ '^[A-Za-z0-9._-]{1,80}$'),
+    decision         TEXT NOT NULL CHECK (decision IN ('allowed', 'denied_unauthenticated', 'denied_validation', 'not_found')),
+    reason_code      TEXT NOT NULL CHECK (reason_code ~ '^[a-z_]{1,40}$'),
+    size_bytes       INTEGER NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -90,5 +92,28 @@ INSERT INTO archive_objects (object_id, tenant_id, object_key, content_note) VAL
     (203, 3, 'exports/tenant-c/inquiry-log-2026-10.csv', '架空の問い合わせ履歴の書き出し（氏名・メールを含む想定）');
 
 INSERT INTO integration_secrets (secret_name, secret_value) VALUES
-    ('storage_master_key',   'demo_storage_master_key_lab_b2_16'),
-    ('backup_passphrase',    'demo_backup_passphrase_lab_b2_16');
+    ('storage_scoped_key',   'demo_storage_scoped_key_lab_b2_16_v2'),
+    ('backup_passphrase',    'demo_backup_passphrase_lab_b2_16_v2');
+
+-- L3：最小権限。既定の PUBLIC 権限を外し、アプリのロールに要るものだけを渡す。
+REVOKE ALL ON DATABASE support_desk FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+
+GRANT CONNECT ON DATABASE support_desk TO desk_upload_app;
+GRANT USAGE ON SCHEMA public TO desk_upload_app;
+
+-- 起動確認（件数）とログイン確認に要る列だけ
+GRANT SELECT (tenant_id) ON tenant_companies TO desk_upload_app;
+GRANT SELECT (account_id, tenant_id, token_sha256) ON operator_accounts TO desk_upload_app;
+
+-- アップロードの台帳：読むことと足すことだけ（書き換え・削除は不可）
+GRANT SELECT, INSERT ON upload_records TO desk_upload_app;
+GRANT USAGE ON SEQUENCE upload_records_upload_id_seq TO desk_upload_app;
+
+-- 記録：足すことだけ（読む・書き換える・消すは不可）
+GRANT INSERT ON upload_audit_logs TO desk_upload_app;
+GRANT USAGE ON SEQUENCE upload_audit_logs_log_id_seq TO desk_upload_app;
+
+-- visitor_inquiries・archive_objects・integration_secrets には何の権限も渡さない。

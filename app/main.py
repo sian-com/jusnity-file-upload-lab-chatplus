@@ -1,59 +1,81 @@
-"""教材用の最小サポートデスク管理アプリ（脆弱性のある構成 main）。
+"""教材用の最小サポートデスク管理アプリ（修正版 solution）。
 
-公式発表にある構造（ファイル形式を限定する検査があったのに、特定の操作をしたとき
-だけ検査の外のファイルを置けた。置かれたものから接続に必要な情報へ届いた）を、
-架空データだけのローカル環境で安全に学ぶための最小アプリ。
+ファイルアップロードの検査のすり抜けと、その先の構造を4つの層で直した解答。
+- L1 受付の検査：保存名を利用者の入力から決めない。知らない項目は断る。拡張子の
+  許可リストと中身（マジックバイト）の両方を確かめ、空・大きすぎるものも断る。
+- L2 置き場と処理：保存名はサーバーが作り、/app の外の実行できない領域に置く。
+  配信は台帳にある保存名だけを固定の Content-Type と nosniff で返す。拡張子で
+  サーバー側の処理に回す経路は持たない。
+- L3 接続情報と最小権限：接続情報は最小権限ロールのものだけを環境変数で受け取る
+  （docker-compose.yml・db/init.sql・Dockerfile 側で非 root・権限の絞り込みを行う）。
+- L4 検知と記録：受付・拒否・配信を、中身やトークンを入れずに upload_audit_logs へ残す。
+  記録できないときは処理そのものを失敗にする。
 
-安全のための決まり：アップロードされたファイルの中身は決して解釈・実行しない。
-「置けたファイルがサーバー側の処理対象になる」構造は、中身を読まずに固定の無害な
-目印（LAB-EXEC-MARKER）を返すだけの処理で表す。接続情報の値そのものは返さない。
+アップロードされたファイルの中身は、形式の判定に先頭の数バイトを見るだけで、
+解釈も実行もしない。
 """
-import configparser
 import hashlib
 import os
 import pathlib
+import re
+import uuid
 
 import psycopg
-from fastapi import FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.datastructures import UploadFile
 
-app = FastAPI(title="lab_support_desk (vulnerable)", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="lab_support_desk (hardened)", docs_url=None, redoc_url=None, openapi_url=None)
 
 SERVICE_ID = "jusnity-support-desk-lab"
-VARIANT = "vulnerable-main"
-BASE_DIR = pathlib.Path(__file__).resolve().parent
+VARIANT = "hardened-solution"
 
-# 設計上の穴（L3 接続情報の層）：データベースとストレージへの接続に必要な情報を、
-# アプリと同じツリーの中の平文ファイルから読む。接続ロールは SUPERUSER。
-SETTINGS_PATH = BASE_DIR / "conf" / "desk_settings.ini"
-_settings = configparser.ConfigParser()
-_settings.read(SETTINGS_PATH, encoding="utf-8")
-DATABASE_URL = _settings["database"]["url"]
+DATABASE_URL = os.environ["DATABASE_URL"]
+UPLOAD_DIR = pathlib.Path(os.environ.get("LAB_UPLOAD_DIR", "/var/lab-uploads"))
 
-# 設計上の穴（L2 置き場と処理の層）：保存先が、アプリが配信する公開領域の中にあり、
-# コードと同じ /app の内側にある。
-UPLOAD_DIR = BASE_DIR / "public" / "files"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+MAX_UPLOAD_BYTES = 1024 * 1024
+MAX_REQUEST_BYTES = 2 * 1024 * 1024
 
-# ファイル形式を限定する検査で許可している拡張子。
-ALLOWED_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".pdf"}
-
-# サーバーが「サーバー側で処理する種類」とみなす拡張子（教材用の目印。実在の言語の
-# 処理系には渡さない）。
-PROCESSED_SUFFIX = ".labx"
+# 許可する形式：判定した種類 → 固定の Content-Type と、名乗ってよい拡張子
+KINDS = {
+    "png": {"media_type": "image/png", "suffixes": {".png"}},
+    "jpg": {"media_type": "image/jpeg", "suffixes": {".jpg", ".jpeg"}},
+    "gif": {"media_type": "image/gif", "suffixes": {".gif"}},
+    "pdf": {"media_type": "application/pdf", "suffixes": {".pdf"}},
+}
+ALLOWED_SUFFIXES = set().union(*(k["suffixes"] for k in KINDS.values()))
+STORED_NAME_RE = re.compile(r"[0-9a-f]{32}\.(png|jpg|gif|pdf)")
+LABEL_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def db_connect():
-    return psycopg.connect(DATABASE_URL, autocommit=True)
+def db_connect(autocommit: bool = True):
+    return psycopg.connect(DATABASE_URL, autocommit=autocommit)
+
+
+def safe_label(text: str) -> str:
+    """記録に残す名前。英数字と . _ - 以外を _ に替え、80字までにする。"""
+    label = LABEL_UNSAFE_RE.sub("_", text or "")[:80]
+    return label or "-"
+
+
+def detect_kind(data: bytes) -> str | None:
+    """中身の先頭（マジックバイト）で形式を判定する。Content-Type ヘッダーは信用しない。"""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:5] == b"%PDF-":
+        return "pdf"
+    return None
 
 
 def current_account(request: Request):
-    """Bearer トークンから担当者アカウントを引く。侵入の経緯は公式に公表されていない
-    ため、ラボではログイン済みの担当者がアップロードする前提にしている。"""
     auth = request.headers.get("authorization", "")
     if not auth.lower().startswith("bearer "):
         return None
@@ -70,24 +92,25 @@ def current_account(request: Request):
     return {"account_id": row[0], "tenant_id": row[1]}
 
 
-def lab_processing_marker(path: pathlib.Path) -> str:
-    """教材用の無害な「サーバー側処理」の目印。
+AUDIT_SQL = (
+    "INSERT INTO upload_audit_logs (actor_account_id, endpoint_kind, object_ref, decision, reason_code, size_bytes)"
+    " VALUES (%s, %s, %s, %s, %s, %s)"
+)
 
-    ファイルの中身は解釈しない（バイト長と SHA-256 を数えるだけ）。OS コマンドの実行、
-    eval、中身による分岐は一切しない。サーバー側で処理される場所からは接続情報の
-    ファイルに手が届く、という構造を示すために、設定ファイルが読めるかどうかと
-    キーの名前だけを返す（値は返さない）。
-    """
-    data = path.read_bytes()
-    readable = os.access(SETTINGS_PATH, os.R_OK)
-    keys = ",".join(f"{sec}.{key}" for sec in _settings.sections() for key in _settings[sec]) if readable else "-"
-    return (
-        "LAB-EXEC-MARKER server-side-processed"
-        f" size={len(data)} sha256={sha256_hex(data)}"
-        f" run_uid={os.getuid()}"
-        f" settings_file_readable={'yes' if readable else 'no'}"
-        f" settings_keys={keys}"
-    )
+
+def write_audit(conn, actor_id, endpoint_kind, object_ref, decision, reason_code, size_bytes=0):
+    """L4：誰が・どの入口で・何を・どう判定されたかを残す。中身とトークンは入れない。"""
+    conn.execute(AUDIT_SQL, (actor_id, endpoint_kind, safe_label(object_ref), decision, reason_code, int(size_bytes)))
+
+
+def refuse(status: int, reason: str, *, actor_id, endpoint_kind: str, object_ref: str, decision: str, size_bytes: int = 0):
+    """断った事実を記録してから応答する。記録できなければ 500 にする（記録の抜けを作らない）。"""
+    try:
+        with db_connect() as conn:
+            write_audit(conn, actor_id, endpoint_kind, object_ref, decision, reason, size_bytes)
+    except Exception:
+        return JSONResponse(status_code=500, content={"detail": "audit_unavailable"})
+    return JSONResponse(status_code=status, content={"detail": reason})
 
 
 @app.get("/health")
@@ -107,12 +130,11 @@ def ready():
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    # 通常の画面はファイルだけを送る（保存名を指定する項目 save_as は画面に無い）。
     return (
         "<!doctype html><meta charset='utf-8'><title>lab_support_desk</title>"
         "<h1>lab_support_desk</h1>"
         "<p>架空データだけを使うローカル学習用の管理画面です。</p>"
-        "<p>添付できる形式：PNG / JPEG / GIF / PDF</p>"
+        "<p>添付できる形式：PNG / JPEG / GIF / PDF（1MiB まで）</p>"
         "<form method='post' action='/api/uploads' enctype='multipart/form-data'>"
         "<input type='file' name='file' accept='.png,.jpg,.jpeg,.gif,.pdf'>"
         "<button type='submit'>アップロード</button></form>"
@@ -134,46 +156,112 @@ def list_uploads(request: Request):
 
 
 @app.post("/api/uploads")
-async def upload_file(request: Request, file: UploadFile = File(...), save_as: str | None = Form(None)):
+async def upload_file(request: Request):
     account = current_account(request)
     if account is None:
-        return JSONResponse(status_code=401, content={"detail": "authentication_required"})
+        return refuse(401, "authentication_required", actor_id=None, endpoint_kind="upload",
+                      object_ref="-", decision="denied_unauthenticated")
+    actor_id = account["account_id"]
 
-    # ファイル形式を限定する検査（従前からある）：送られたファイル名の拡張子を見る。
-    original = os.path.basename(file.filename or "")
-    if pathlib.Path(original).suffix.lower() not in ALLOWED_SUFFIXES:
-        return JSONResponse(status_code=415, content={"detail": "file_type_not_allowed"})
+    def refuse_upload(status: int, reason: str, object_ref: str = "-", size_bytes: int = 0):
+        return refuse(status, reason, actor_id=actor_id, endpoint_kind="upload",
+                      object_ref=object_ref, decision="denied_validation", size_bytes=size_bytes)
 
-    data = await file.read()
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_REQUEST_BYTES:
+        return refuse_upload(413, "request_too_large")
 
-    # 脆弱性（L1 受付の検査の層）：検査したのは「送られたファイル名」だけ。実際の保存に
-    # 使う名前は、画面からは送られない別の項目 save_as で上書きでき、そちらは検査して
-    # いない（検査した値と使う値が違う）。中身が拡張子と合っているかも見ていない。
-    name = os.path.basename(save_as) if save_as else original
-    if name in ("", ".", ".."):
-        name = original
+    try:
+        form = await request.form(max_files=1, max_fields=4)
+    except Exception:
+        return refuse_upload(400, "invalid_form")
 
-    # 脆弱性（L2）：送られた名前のまま、公開領域の中に保存する。
-    (UPLOAD_DIR / name).write_bytes(data)
+    try:
+        items = form.multi_items()
+        uploads = [value for key, value in items if key == "file"]
+        if len(uploads) != 1 or not isinstance(uploads[0], UploadFile):
+            return refuse_upload(422, "file_required")
+        upload = uploads[0]
+        original = os.path.basename(upload.filename or "")
 
-    media_type = file.content_type or "application/octet-stream"
-    with db_connect() as conn:
-        conn.execute(
-            "INSERT INTO upload_records (tenant_id, account_id, original_name, stored_name, media_type, size_bytes, sha256_hex)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s)",
-            (account["tenant_id"], account["account_id"], original, name, media_type, len(data), sha256_hex(data)),
-        )
-    # 脆弱性（L4 検知と記録の層）：受け付けた・断ったの記録を upload_audit_logs に残していない。
-    return {"status": "stored", "name": name, "url": f"/files/{name}", "media_type": media_type, "size_bytes": len(data)}
+        # L1：受け付ける項目は file だけ。保存名を指定する項目などは、中身を見ずに断る
+        # （検査していない値を保存に使う道を作らない）。
+        if any(key != "file" for key, _ in items):
+            return refuse_upload(422, "unexpected_form_field", original)
+
+        data = await upload.read(MAX_UPLOAD_BYTES + 1)
+        size = upload.size if upload.size is not None else len(data)
+    finally:
+        await form.close()
+
+    if size == 0:
+        return refuse_upload(422, "empty_file", original)
+    if size > MAX_UPLOAD_BYTES or len(data) > MAX_UPLOAD_BYTES:
+        return refuse_upload(413, "file_too_large", original, size)
+
+    # L1：拡張子は許可リストで確かめる（保存にはこの拡張子を使わない）。
+    suffix = pathlib.Path(original).suffix.lower()
+    if suffix not in ALLOWED_SUFFIXES:
+        return refuse_upload(415, "file_type_not_allowed", original, size)
+
+    # L1：中身で形式を判定し、名乗った拡張子と合わなければ断る。
+    kind = detect_kind(data)
+    if kind is None or suffix not in KINDS[kind]["suffixes"]:
+        return refuse_upload(415, "content_mismatch", original, size)
+
+    # L2：保存名はサーバーが作る（推測できない名前＋判定した形式の拡張子）。
+    stored_name = f"{uuid.uuid4().hex}.{kind}"
+    media_type = KINDS[kind]["media_type"]
+    path = UPLOAD_DIR / stored_name
+    try:
+        with open(path, "xb") as fh:
+            fh.write(data)
+        os.chmod(path, 0o640)
+        # 台帳と記録を同じトランザクションで書く（どちらかが欠けたら全体を取り消す）。
+        with db_connect(autocommit=False) as conn:
+            conn.execute(
+                "INSERT INTO upload_records (tenant_id, account_id, original_name, stored_name, media_type, size_bytes, sha256_hex)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                (account["tenant_id"], actor_id, safe_label(original), stored_name, media_type, size, sha256_hex(data)),
+            )
+            write_audit(conn, actor_id, "upload", stored_name, "allowed", "stored", size)
+    except Exception:
+        path.unlink(missing_ok=True)
+        return JSONResponse(status_code=500, content={"detail": "storage_failed"})
+
+    return {"status": "stored", "name": stored_name, "url": f"/files/{stored_name}", "media_type": media_type, "size_bytes": size}
 
 
 @app.get("/files/{name}")
 def serve_file(name: str):
-    path = UPLOAD_DIR / os.path.basename(name)
-    if not path.is_file():
-        return JSONResponse(status_code=404, content={"detail": "not_found"})
-    # 脆弱性（L2）：公開領域に置かれたファイルを配るとき、サーバー側で処理する種類の
-    # 拡張子なら、サーバー側の処理（教材用の無害な目印）に回してしまう。
-    if path.suffix == PROCESSED_SUFFIX:
-        return PlainTextResponse(lab_processing_marker(path))
-    return FileResponse(path)
+    def not_found():
+        return refuse(404, "not_found", actor_id=None, endpoint_kind="download",
+                      object_ref=name, decision="not_found")
+
+    # L2：サーバーが作った保存名の形でなければ、ファイルを探しにも行かない。
+    if not STORED_NAME_RE.fullmatch(name):
+        return not_found()
+    with db_connect() as conn:
+        row = conn.execute(
+            "SELECT media_type, size_bytes FROM upload_records WHERE stored_name = %s", (name,)
+        ).fetchone()
+    path = UPLOAD_DIR / name
+    if row is None or not path.is_file():
+        return not_found()
+
+    try:
+        with db_connect() as conn:
+            write_audit(conn, None, "download", name, "allowed", "served", row[1])
+    except Exception:
+        return JSONResponse(status_code=500, content={"detail": "audit_unavailable"})
+
+    # L2：台帳にある固定の Content-Type で、添付として返す。サーバー側の処理には回さない。
+    return FileResponse(
+        path,
+        media_type=row[0],
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'attachment; filename="{name}"',
+            "Cache-Control": "no-store",
+        },
+    )

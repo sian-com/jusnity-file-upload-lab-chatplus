@@ -1,4 +1,4 @@
-name: jusnity-lab-b2-16-main
+name: jusnity-lab-b2-16-solution
 
 services:
   db:
@@ -9,21 +9,35 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d support_desk"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d support_desk"]
       interval: 2s
       timeout: 3s
       retries: 15
 
   app:
     build: ./app
+    environment:
+      # L3：アプリに渡す接続情報は、最小権限ロール desk_upload_app のものだけ。
+      # ストレージの鍵と管理ロールの接続情報は、このコンテナには置かない。
+      DATABASE_URL: postgresql://desk_upload_app:desk_upload_app_demo_pass_v2@db:5432/support_desk
+      LAB_UPLOAD_DIR: /var/lab-uploads
     depends_on:
       db:
         condition: service_healthy
-    # 設定漏れ（L3）：ゲートウェイを経由しないバックエンド直通ポートがホスト側に開いたまま。
-    # 接続情報は環境変数ではなく app/conf/desk_settings.ini（アプリのツリー内の平文ファイル）にある。
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-18581}:8000"
+    # L2：ルートファイルシステムは読み取り専用。書けるのは実行できない一時領域だけ。
+    read_only: true
+    tmpfs:
+      - /var/lab-uploads:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0750
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    # L3：バックエンド直通ポートは廃止。ホスト公開は gateway だけ。
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -33,3 +47,10 @@ services:
       - app
     ports:
       - "127.0.0.1:${LAB_PORT:-18580}:8080"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true
