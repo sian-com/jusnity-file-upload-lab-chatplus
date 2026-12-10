@@ -7,8 +7,12 @@ services:
       POSTGRES_DB: support_desk
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    # L3：管理ユーザー postgres は db コンテナの中からだけ入れる（db/pg_hba.conf）。
+    # 下の固定の管理パスワードを知っていても、app からネットワーク越しには入れない。
+    command: ["postgres", "-c", "hba_file=/etc/lab-postgres/pg_hba.conf"]
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - ./db/pg_hba.conf:/etc/lab-postgres/pg_hba.conf:ro
     networks:
       - backend
     healthcheck:
@@ -30,7 +34,8 @@ services:
     # L2：ルートファイルシステムは読み取り専用。書けるのは実行できない一時領域だけ。
     read_only: true
     tmpfs:
-      - /var/lab-uploads:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0750
+      # 一時領域：app を作り直すと中身が消える。台帳（DB）と一緒に初期化する（docker compose down -v）。
+      - /var/lab-uploads:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001,mode=0750
       - /tmp:rw,noexec,nosuid,nodev,size=16m
     # L3：バックエンド直通ポートは廃止。ホスト公開は gateway だけ。
     expose:

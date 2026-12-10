@@ -10,6 +10,8 @@
   （docker-compose.yml・db/init.sql・Dockerfile 側で非 root・権限の絞り込みを行う）。
 - L4 検知と記録：受付・拒否・配信を、中身やトークンを入れずに upload_audit_logs へ残す。
   認証できた要求は担当者（主体）つきで残す。未認証の要求は主体を特定できないので空。
+  利用者が送った名前（ファイル名・URL の名前）は、サーバーが作った保存名の形でなければ
+  そのまま残さず、SHA-256 の先頭16桁だけを残す（名前に紛れたトークンなどを記録に写さない）。
   記録できないときは処理そのものを失敗にする。
 
 アップロードされたファイルの中身は、形式の判定に先頭の数バイトを見るだけで、
@@ -58,9 +60,23 @@ def db_connect(autocommit: bool = True):
 
 
 def safe_label(text: str) -> str:
-    """記録に残す名前。英数字と . _ - 以外を _ に替え、80字までにする。"""
+    """台帳に残す元の名前。英数字と . _ - 以外を _ に替え、80字までにする。"""
     label = LABEL_UNSAFE_RE.sub("_", text or "")[:80]
     return label or "-"
+
+
+def audit_ref(text: str) -> str:
+    """L4：記録に残す対象の名前。
+
+    サーバーが作った保存名（32桁の16進＋拡張子）だけはそのまま残す。利用者が送った
+    それ以外の名前（ファイル名・URL の名前）は、中身を写さず SHA-256 の先頭16桁にする。
+    同じ名前の試行は同じ値になるので追えるが、名前に紛れた文字列（トークンなど）は残らない。
+    """
+    if not text or text == "-":
+        return "-"
+    if STORED_NAME_RE.fullmatch(text):
+        return text
+    return "client-sha256-" + sha256_hex(text.encode("utf-8", "surrogateescape"))[:16]
 
 
 def detect_kind(data: bytes) -> str | None:
@@ -102,7 +118,7 @@ AUDIT_SQL = (
 def write_audit(conn, actor_id, endpoint_kind, object_ref, decision, reason_code, size_bytes=0):
     """L4：誰が・どの入口で・何を・どう判定されたかを残す。中身とトークンは入れない。
     actor_id は認証できた担当者。未認証の要求では主体を特定できないので None（空）になる。"""
-    conn.execute(AUDIT_SQL, (actor_id, endpoint_kind, safe_label(object_ref), decision, reason_code, int(size_bytes)))
+    conn.execute(AUDIT_SQL, (actor_id, endpoint_kind, audit_ref(object_ref), decision, reason_code, int(size_bytes)))
 
 
 def refuse(status: int, reason: str, *, actor_id, endpoint_kind: str, object_ref: str, decision: str,
@@ -134,14 +150,17 @@ def ready():
 
 @app.get("/", response_class=HTMLResponse)
 def index():
+    # この教材の API は担当者のトークンを Authorization ヘッダーで受け取る。ブラウザの
+    # フォームはこのヘッダーを付けられないため、画面からの送信は用意していない。
     return (
         "<!doctype html><meta charset='utf-8'><title>lab_support_desk</title>"
         "<h1>lab_support_desk</h1>"
         "<p>架空データだけを使うローカル学習用の管理画面です。</p>"
         "<p>添付できる形式：PNG / JPEG / GIF / PDF（1MiB まで）</p>"
-        "<form method='post' action='/api/uploads' enctype='multipart/form-data'>"
-        "<input type='file' name='file' accept='.png,.jpg,.jpeg,.gif,.pdf'>"
-        "<button type='submit'>アップロード</button></form>"
+        "<p>アップロードと配信には、担当者のトークンを <code>Authorization: Bearer</code> ヘッダーで付ける必要があります。"
+        "ブラウザのフォームではこのヘッダーを付けられないため、この画面から送る機能はありません。"
+        "手元で試すときは次のように curl で送ってください（教材用の固定デモトークン）。</p>"
+        "<pre>curl -H 'Authorization: Bearer tok_operator_alpha' -F 'file=@photo.png' http://127.0.0.1:18580/api/uploads</pre>"
     )
 
 
@@ -155,8 +174,16 @@ def list_uploads(request: Request):
             "SELECT stored_name, media_type, size_bytes FROM upload_records WHERE tenant_id = %s ORDER BY upload_id",
             (account["tenant_id"],),
         ).fetchall()
-    items = [{"name": r[0], "media_type": r[1], "size_bytes": r[2], "url": f"/files/{r[0]}"} for r in rows]
-    return {"count": len(items), "items": items}
+    # 保存先は一時領域なので、app を作り直すとファイルだけが消え、台帳の行が残ることがある。
+    # 実体の無い行は一覧に出さず、件数だけを missing_files で知らせる（台帳と保存先は
+    # docker compose down -v で一緒に初期化する）。
+    items, missing = [], 0
+    for r in rows:
+        if (UPLOAD_DIR / r[0]).is_file():
+            items.append({"name": r[0], "media_type": r[1], "size_bytes": r[2], "url": f"/files/{r[0]}"})
+        else:
+            missing += 1
+    return {"count": len(items), "items": items, "missing_files": missing}
 
 
 @app.post("/api/uploads")
