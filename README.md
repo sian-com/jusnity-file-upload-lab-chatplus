@@ -77,9 +77,9 @@ docker compose up -d --build
 ### 2. 4つの層（受付の検査・置き場と処理・接続情報と最小権限・検知と記録）を修正する
 
 1. **受付の検査の層**：`POST /api/uploads` で、保存に使う名前を利用者の入力から決めない（`save_as` のような保存名を指定する項目は、断るか無視し、どちらの場合も保存名に使わない）。許可する形式（PNG・JPEG・GIF・PDF）を、拡張子の許可リストと中身（先頭のマジックバイト）の両方で確かめ、合わないもの・空のもの・1MiB（1,048,576 バイト）を超えるものは 4xx で断る。正しい PNG・GIF・PDF は、ちょうど 1MiB のものも含めて今までどおり `200` で受け付ける。トークンなし・無効なトークンは `401` で断る。
-2. **置き場と処理の層**：保存名はサーバーが作る（推測できない名前＋判定した形式の拡張子）。保存先は `/app` の外の、実行できない領域（`noexec`）にする。`GET /files/{name}` は、担当者の認証を確かめたうえで（トークンなし・無効なトークンは `401`）、その担当者の利用企業の台帳にある保存名だけを、固定の Content-Type と `X-Content-Type-Options: nosniff` を付けて返し（ほかの利用企業の担当者には `403` か `404`）、拡張子でサーバー側の処理に回す経路（`.labx` の目印）をなくす。
+2. **置き場と処理の層**：保存名はサーバーが作る（推測できない名前＋判定した形式の拡張子）。保存先は `/app` の外の、実行できない領域（`noexec`）にする。`GET /files/{name}` は、担当者の認証を確かめたうえで（トークンなし・無効なトークンは `401`）、その担当者の利用企業の台帳にある保存名だけを、固定の Content-Type と `X-Content-Type-Options: nosniff` を付けて返し（ほかの利用企業の担当者には `403` か `404`。台帳に無い名前は、保存先に直接置かれたファイルでも、トークンの有無にかかわらず 4xx で断って中身を返さない）、拡張子でサーバー側の処理に回す経路（`.labx` の目印）をなくす。
 3. **接続情報と最小権限の層**：`docker-compose.yml` のバックエンド直通ポート（`:18581`）を閉じてゲートウェイ経由（`:18580`）だけにする。平文の接続情報とストレージの鍵を置いた `app/conf/desk_settings.ini` をアプリのツリーから無くす。アプリの DB 接続ロールを `SUPERUSER` でない最小権限のロールに替え、`visitor_inquiries`・`archive_objects`・`integration_secrets` を読めなくする。DB の管理ユーザー `postgres` の固定パスワードは `docker-compose.yml` に書いてあり誰でも読めるので、`app` のコンテナからネットワーク越しに `postgres` として入れないようにする（`db` コンテナの中からの管理操作は残してよい）。アプリを root 以外のユーザーで動かす。
-4. **検知と記録の層**：アップロードの受付と拒否（未認証を含む）、ファイルの配信（許可と拒否）について、要求ごとに、ファイルの中身やトークンを入れずに `upload_audit_logs`（`actor_account_id`, `endpoint_kind`, `object_ref`, `decision`, `reason_code`, `size_bytes`）へ記録する。`actor_account_id` には認証できた担当者の番号を入れ、未認証の要求では空（`NULL`）にする。`decision` は許可と拒否が分かる値（`allowed`・`denied_validation`・`denied_unauthenticated`・`not_found` など）にする。
+4. **検知と記録の層**：アップロードの受付と拒否（未認証を含む）、ファイルの配信（許可と拒否）について、要求ごとにちょうど1行、ファイルの中身やトークンを入れずに `upload_audit_logs`（`actor_account_id`, `endpoint_kind`, `object_ref`, `decision`, `reason_code`, `size_bytes`）へ記録する。`actor_account_id` には認証できた担当者の番号を入れ、未認証の要求では空（`NULL`）にする。`decision` は許可と拒否が分かる値（`allowed`・`denied_validation`・`denied_unauthenticated`・`not_found` など）にする。`reason_code` には理由を、`size_bytes` には受け付けた・配信したファイルのバイト数（断った要求では分かる範囲で。分からなければ `0`）を、`object_ref` には対象（保存名。利用者が送った名前は、そのままか、同じ名前なら同じ値になる仮名）を入れる。
 
 ### 3. 停止・ブランチ切り替え・答え合わせ
 
